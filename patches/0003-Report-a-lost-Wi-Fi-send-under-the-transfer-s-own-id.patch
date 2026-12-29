@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matias Alejandro Yocca <5626046+matiasyocca@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:49:40 +0000
+Subject: [PATCH] Report a lost Wi-Fi send under the transfer's own id
+
+It was reported under the peer's address, which only matches when the caller
+uses the address as the id.
+---
+ core_lib/src/manager.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/core_lib/src/manager.rs b/core_lib/src/manager.rs
+index c98882e..158e365 100644
+--- a/core_lib/src/manager.rs
++++ b/core_lib/src/manager.rs
+@@ -172,6 +172,7 @@ impl TcpServer {
+             )
+         })??;
+         let _ = socket.set_nodelay(true);
++        let report_id = si.id.clone();
+ 
+         // Wrap in the migratable stream so a bandwidth upgrade can swap the
+         // transport even on a direct TCP send (Windows receivers demand the
+@@ -196,7 +197,7 @@ impl TcpServer {
+         // Send UKEY init
+         or.send_ukey2_client_init().await?;
+ 
+-        self.drive_outbound(ctk, or, si.addr).await;
++        self.drive_outbound(ctk, or, report_id).await;
+         Ok(())
+     }
+ 
+-- 
+2.43.0
+

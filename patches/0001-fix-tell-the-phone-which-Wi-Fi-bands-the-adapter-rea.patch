@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matias Alejandro Yocca <5626046+matiasyocca@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:38:07 +0000
+Subject: [PATCH] fix: tell the phone which Wi-Fi bands the adapter really has
+
+Both directions told the phone we support 5 GHz, and receiving also claimed
+6 GHz, whatever the adapter. With a 2.4 GHz-only adapter the phone may then
+host a network this machine can't see, and joining it runs into two failed
+12 s activations.
+
+Read the bands from NetworkManager and report those. If the phone still hosts
+on a band the adapter lacks, skip the join: sending reports UPGRADE_FAILURE so
+the phone can try the next medium, receiving goes straight to our own 2.4 GHz
+hotspot. Bands NetworkManager doesn't know still count as supported, as before.
+
+Co-Authored-By: Cursor Agent <cursoragent@cursor.com>
+---
+ core_lib/src/hdl/hotspot.rs  | 154 ++++++++++++++++++++++++++++++++---
+ core_lib/src/hdl/inbound.rs  |  19 +++--
+ core_lib/src/hdl/outbound.rs |  24 +++++-
+ 3 files changed, 180 insertions(+), 17 deletions(-)
+
+diff --git a/core_lib/src/hdl/hotspot.rs b/core_lib/src/hdl/hotspot.rs
+index 9e96074..171f0a3 100644
+--- a/core_lib/src/hdl/hotspot.rs
++++ b/core_lib/src/hdl/hotspot.rs
+@@ -76,15 +76,92 @@ impl Drop for JoinGuard {
+     }
+ }
+ 
++/// Bands the Wi-Fi adapter can use, as far as NetworkManager knows. `None`
++/// means unknown; an unknown band counts as supported, so an adapter we can't
++/// read is offered every medium rather than being held back.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct WifiBands {
++    five_ghz: Option<bool>,
++    six_ghz: Option<bool>,
++}
++
++impl WifiBands {
++    /// Parses `nmcli -t -f WIFI-PROPERTIES device show <ifname>`. Older
++    /// NetworkManager has no 6GHZ line, and prints "unknown" for a driver that
++    /// doesn't report its bands.
++    fn parse(properties: &str) -> Self {
++        let band = |key: &str| {
++            properties
++                .lines()
++                .find_map(|l| l.strip_prefix("WIFI-PROPERTIES.")?.strip_prefix(key))
++                .and_then(|v| match v.trim() {
++                    "yes" => Some(true),
++                    "no" => Some(false),
++                    _ => None,
++                })
++        };
++        Self {
++            five_ghz: band("5GHZ:"),
++            six_ghz: band("6GHZ:"),
++        }
++    }
++
++    pub fn supports_5_ghz(&self) -> bool {
++        self.five_ghz.unwrap_or(true)
++    }
++
++    pub fn supports_6_ghz(&self) -> bool {
++        self.six_ghz.unwrap_or(true)
++    }
++
++    /// Whether the adapter can join a network the peer hosts at `frequency`
++    /// (MHz). Peers may leave the frequency out (-1), which rules nothing out.
++    pub fn can_join(&self, frequency: i32) -> bool {
++        match frequency {
++            4900..=5924 => self.supports_5_ghz(),
++            5925..=7125 => self.supports_6_ghz(),
++            _ => true,
++        }
++    }
++}
++
++/// Reads the bands of the adapter `join_wifi` would use. Bounded, because the
++/// peer is waiting on our connection request while we ask.
++pub async fn wifi_bands() -> WifiBands {
++    let query = async {
++        let ifname = wifi_ifname().await?;
++        nmcli(&["-t", "-f", "WIFI-PROPERTIES", "device", "show", &ifname]).await
++    };
++    match tokio::time::timeout(std::time::Duration::from_secs(2), query).await {
++        Ok(Ok(properties)) => {
++            let bands = WifiBands::parse(&properties);
++            debug!("Wi-Fi bands: {bands:?}");
++            bands
++        }
++        Ok(Err(e)) => {
++            debug!("Wi-Fi bands unknown: {e}");
++            WifiBands::default()
++        }
++        Err(_) => {
++            debug!("Wi-Fi bands unknown: nmcli timed out");
++            WifiBands::default()
++        }
++    }
++}
++
++async fn wifi_ifname() -> Result<String, anyhow::Error> {
++    nmcli(&["-t", "-f", "DEVICE,TYPE", "device"])
++        .await?
++        .lines()
++        .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
++        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))
++}
++
+ /// Joins a peer-hosted Wi-Fi network (the phone's Wi-Fi Direct group appears
+ /// as a WPA2 AP) and waits for an address. Takes the Wi-Fi interface off its
+ /// current network for the duration; the guard restores it on drop.
+ pub async fn join_wifi(ssid: &str, password: &str) -> Result<JoinGuard, anyhow::Error> {
+-    let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
+-    let ifname = devs
+-        .lines()
+-        .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
+-        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
++    let ifname = wifi_ifname().await?;
+ 
+     // Remember the current Wi-Fi connection so it can be restored afterwards.
+     let suffix = format!(":{ifname}");
+@@ -214,11 +291,7 @@ async fn nmcli(args: &[&str]) -> Result<String, anyhow::Error> {
+ /// credentials. Single-channel radios are taken off their current network for
+ /// the duration; NetworkManager reconnects them after teardown.
+ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
+-    let devs = nmcli(&["-t", "-f", "DEVICE,TYPE", "device"]).await?;
+-    let ifname = devs
+-        .lines()
+-        .find_map(|l| l.strip_suffix(":wifi").map(str::to_owned))
+-        .ok_or_else(|| anyhow::anyhow!("no Wi-Fi interface"))?;
++    let ifname = wifi_ifname().await?;
+ 
+     // Scoped: ThreadRng is !Send and must not live across an await.
+     let (ssid, password) = {
+@@ -294,3 +367,64 @@ pub async fn start_hotspot() -> Result<HotspotGuard, anyhow::Error> {
+         frequency,
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn properties(five: &str, six: Option<&str>) -> String {
++        let mut s = format!(
++            "WIFI-PROPERTIES.WEP:yes\nWIFI-PROPERTIES.WPA2:yes\nWIFI-PROPERTIES.AP:yes\n\
++             WIFI-PROPERTIES.2GHZ:yes\nWIFI-PROPERTIES.5GHZ:{five}\n"
++        );
++        if let Some(six) = six {
++            s.push_str(&format!("WIFI-PROPERTIES.6GHZ:{six}\n"));
++        }
++        s
++    }
++
++    #[test]
++    fn a_2_4_ghz_adapter_joins_only_2_4_ghz() {
++        let bands = WifiBands::parse(&properties("no", Some("no")));
++        assert!(!bands.supports_5_ghz());
++        assert!(!bands.supports_6_ghz());
++        assert!(bands.can_join(2437));
++        assert!(!bands.can_join(5180));
++        assert!(!bands.can_join(5745));
++        assert!(!bands.can_join(5955));
++    }
++
++    #[test]
++    fn a_dual_band_adapter_joins_5_but_not_6_ghz() {
++        let bands = WifiBands::parse(&properties("yes", Some("no")));
++        assert!(bands.supports_5_ghz());
++        assert!(bands.can_join(5745));
++        assert!(bands.can_join(5885));
++        assert!(!bands.can_join(5955));
++    }
++
++    #[test]
++    fn unknown_bands_rule_nothing_out() {
++        for bands in [
++            WifiBands::default(),
++            WifiBands::parse(""),
++            WifiBands::parse(&properties("unknown", Some("unknown"))),
++        ] {
++            assert!(bands.supports_5_ghz());
++            assert!(bands.supports_6_ghz());
++            assert!(bands.can_join(5745));
++            assert!(bands.can_join(6115));
++        }
++        // NetworkManager without the 6GHZ property.
++        let older = WifiBands::parse(&properties("no", None));
++        assert!(!older.supports_5_ghz());
++        assert!(older.supports_6_ghz());
++    }
++
++    #[test]
++    fn an_offer_without_a_frequency_is_still_tried() {
++        let bands = WifiBands::parse(&properties("no", Some("no")));
++        assert!(bands.can_join(-1));
++        assert!(bands.can_join(0));
++    }
++}
+diff --git a/core_lib/src/hdl/inbound.rs b/core_lib/src/hdl/inbound.rs
+index 2caa62d..44d6de0 100644
+--- a/core_lib/src/hdl/inbound.rs
++++ b/core_lib/src/hdl/inbound.rs
+@@ -2247,18 +2247,20 @@ impl InboundRequest<crate::hdl::MigratableStream> {
+             return Ok(false);
+         }
+ 
++        let bands = crate::hdl::wifi_bands().await;
++
+         // Request WIFI_HOTSPOT specifically: when the receiver presents as
+         // WINDOWS, Android's WIFI_DIRECT handler switches to WinRT device-name
+         // / WPS-PIN auth and leaves `ssid`/`password` empty, whereas
+-        // WIFI_HOTSPOT always spawns a 5 GHz WPA2 hotspot with explicit
+-        // SSID + password + gateway + port.
++        // WIFI_HOTSPOT always spawns a WPA2 hotspot with explicit SSID +
++        // password + gateway + port, on 5 GHz when we say we support it.
+         let req_info = UpgradePathInfo {
+             medium: Some(UpMedium::WifiHotspot.into()),
+             upgrade_path_request: Some(UpgradePathRequest {
+                 mediums: vec![UpMedium::WifiHotspot.into()],
+                 medium_meta_data: Some(MediumMetadata {
+-                    supports_5_ghz: Some(true),
+-                    supports_6_ghz: Some(true),
++                    supports_5_ghz: Some(bands.supports_5_ghz()),
++                    supports_6_ghz: Some(bands.supports_6_ghz()),
+                     ap_frequency: Some(-1),
+                     medium_role: Some(MediumRole {
+                         support_wifi_direct_group_client: Some(true),
+@@ -2277,7 +2279,7 @@ impl InboundRequest<crate::hdl::MigratableStream> {
+         };
+ 
+         info!(
+-            "BWU: requesting role switch (UPGRADE_PATH_REQUEST) so phone hosts 5 GHz Wi-Fi Hotspot"
++            "BWU: requesting role switch (UPGRADE_PATH_REQUEST) so phone hosts a Wi-Fi Hotspot ({bands:?})"
+         );
+         self.encrypt_and_send(&Self::bwu_frame(
+             EventType::UpgradePathRequest,
+@@ -2375,6 +2377,13 @@ impl InboundRequest<crate::hdl::MigratableStream> {
+             return Ok(false);
+         }
+ 
++        if !bands.can_join(freq) {
++            info!(
++                "BWU: phone hosts {medium:?} at {freq} MHz, a band this adapter lacks; falling back to local hotspot"
++            );
++            return Ok(false);
++        }
++
+         info!(
+             "BWU: phone hosts {medium:?} '{ssid}' (gateway {gateway}:{port}, freq {freq} MHz, unencrypted={offer_disables_enc}); joining"
+         );
+diff --git a/core_lib/src/hdl/outbound.rs b/core_lib/src/hdl/outbound.rs
+index 3616db4..fbaf89d 100644
+--- a/core_lib/src/hdl/outbound.rs
++++ b/core_lib/src/hdl/outbound.rs
+@@ -390,16 +390,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
+         let meta_exp = std::env::var("PACKET_SEND_META")
+             .ok()
+             .map(|v| v.to_ascii_lowercase());
++        #[cfg(all(feature = "experimental", target_os = "linux"))]
++        let supports_5_ghz = crate::hdl::wifi_bands().await.supports_5_ghz();
++        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
++        let supports_5_ghz = true;
+         let medium_metadata = match meta_exp.as_deref() {
+             Some("plain") => None,
+             Some("norole") => Some(location_nearby_connections::MediumMetadata {
+-                supports_5_ghz: Some(true),
++                supports_5_ghz: Some(supports_5_ghz),
+                 ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
+                 ap_frequency: Some(-1),
+                 ..Default::default()
+             }),
+             _ => Some(location_nearby_connections::MediumMetadata {
+-                supports_5_ghz: Some(true),
++                supports_5_ghz: Some(supports_5_ghz),
+                 ip_address: crate::utils::local_ipv4().map(|ip| ip.to_vec()),
+                 ap_frequency: Some(-1),
+                 medium_role: Some(location_nearby_connections::MediumRole {
+@@ -1351,6 +1355,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + WifiUpgradable> OutboundRequest<S> {
+                                 );
+                                 return Ok(false);
+                             };
++                            #[cfg(all(feature = "experimental", target_os = "linux"))]
++                            if !crate::hdl::wifi_bands().await.can_join(freq) {
++                                if self.socket.is_low_bandwidth() && fallbacks < BWU_MAX_FALLBACKS {
++                                    fallbacks += 1;
++                                    info!(
++                                        "BWU(send): phone hosts {medium:?} at {freq} MHz, a band this adapter lacks; sending UPGRADE_FAILURE to try next medium"
++                                    );
++                                    self.send_bwu_failure(upi.and_then(|u| u.medium)).await;
++                                    deadline = tokio::time::Instant::now() + BWU_RETRY_WAIT;
++                                    continue;
++                                }
++                                info!(
++                                    "BWU(send): phone hosts {medium:?} at {freq} MHz, a band this adapter lacks; staying on BLE"
++                                );
++                                return Ok(false);
++                            }
+                             info!(
+                                 "BWU(send): phone hosts {medium:?} '{ssid}' (gateway {gateway}:{port}, freq {freq}); joining"
+                             );
+-- 
+2.43.0
+

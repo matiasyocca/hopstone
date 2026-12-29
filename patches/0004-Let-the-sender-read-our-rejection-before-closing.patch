@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matias Alejandro Yocca <5626046+matiasyocca@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:14:23 +0000
+Subject: [PATCH] Let the sender read our rejection before closing
+
+---
+ core_lib/src/hdl/inbound.rs | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/core_lib/src/hdl/inbound.rs b/core_lib/src/hdl/inbound.rs
+index 21c16b6..df20167 100644
+--- a/core_lib/src/hdl/inbound.rs
++++ b/core_lib/src/hdl/inbound.rs
+@@ -550,6 +550,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
+                                     self.reject_transfer(Some(
+                                         sharing_nearby::connection_response_frame::Status::Reject
+                                     )).await?;
++                                    self.wait_for_hang_up().await;
+                                     return Err(anyhow!(crate::errors::AppError::NotAnError));
+                                 },
+                                 TransferAction::TransferCancel => {
+@@ -1756,6 +1757,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> InboundRequest<S> {
+         Ok(())
+     }
+ 
++    /// Closing a TCP socket with unread data resets it, and the reset can
++    /// overtake the rejection we just sent: the sender then reports a lost
++    /// connection instead of "declined". Read until the sender hangs up.
++    async fn wait_for_hang_up(&mut self) {
++        let mut buf = [0u8; 1024];
++        let _ = tokio::time::timeout(Duration::from_secs(2), async {
++            while matches!(self.socket.read(&mut buf).await, Ok(n) if n > 0) {}
++        })
++        .await;
++    }
++
+     async fn finalize_key_exchange(
+         &mut self,
+         raw_peer_key: GenericPublicKey,
+-- 
+2.43.0
+

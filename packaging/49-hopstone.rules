@@ -1,0 +1,13 @@
+// Transfers without a shared network join or host a temporary Wi-Fi network.
+// NetworkManager lets the netdev group do that only from an active local
+// session, which an app started by the device's launcher (or over SSH) isn't.
+polkit.addRule(function (action, subject) {
+    var needed = [
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.settings.modify.system",
+        "org.freedesktop.NetworkManager.wifi.share.protected",
+    ];
+    if (needed.indexOf(action.id) !== -1 && subject.isInGroup("netdev")) {
+        return polkit.Result.YES;
+    }
+});

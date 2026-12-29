@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matias Alejandro Yocca <5626046+matiasyocca@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:40:00 +0000
+Subject: [PATCH] Show a foldable as a phone
+
+Quick Share gives foldables their own device type, 5. Without it they were
+listed as an unknown device.
+---
+diff --git a/core_lib/src/utils.rs b/core_lib/src/utils.rs
+index 90cc3a2..76e48aa 100644
+--- a/core_lib/src/utils.rs
++++ b/core_lib/src/utils.rs
+@@ -34,6 +34,7 @@ impl DeviceType {
+             1 => DeviceType::Phone,
+             2 => DeviceType::Tablet,
+             3 => DeviceType::Laptop,
++            5 => DeviceType::Phone, // foldable
+             _ => DeviceType::Unknown,
+         }
+     }
+-- 
